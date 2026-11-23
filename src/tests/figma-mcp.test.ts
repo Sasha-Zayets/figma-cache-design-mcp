@@ -15,6 +15,7 @@ import { FigmaApiError, FigmaClient } from "../figma-client.js";
 import {
   createFigmaBlockServer,
   handleCacheDesign,
+  handleCheckCache,
   handleCleanCache,
   handleGetAssets,
   handleGetBlock,
@@ -686,6 +687,7 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
     const toolNames = toolsList.tools.map((t) => t.name).sort();
     assert.deepEqual(toolNames, [
       "cache_design",
+      "check_cache",
       "clean_cache",
       "get_assets",
       "get_block",
@@ -920,5 +922,115 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
     assert.equal(figmaApiCalls.length, 3, "Still 0 new Figma API calls");
     assert.match(singleAssetOutput, /Extracted Figma Assets \(1\)/);
     assert.match(singleAssetOutput, /Hero Banner/);
+  });
+
+  it("Scenario 13: 24h passive verification on MCP requests + explicit check_cache tool (warns when outdated without auto-updating cache)", async () => {
+    let remoteLastTouchedAt = "2026-11-20T10:00:00Z";
+    let remoteVersion = "v1";
+    const apiCalls: string[] = [];
+
+    const mockFetch = (async (input: string | URL) => {
+      const url = String(input);
+      apiCalls.push(url);
+
+      if (url.includes("/nodes?ids=")) {
+        return new Response(
+          JSON.stringify({
+            name: "Design System",
+            lastModified: remoteLastTouchedAt,
+            version: remoteVersion,
+            nodes: {
+              "10:100": { document: MOCK_PAGE_NODE.children![0] },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url.endsWith("/meta")) {
+        return new Response(
+          JSON.stringify({
+            file: {
+              name: "Design System",
+              last_touched_at: remoteLastTouchedAt,
+              version: remoteVersion,
+              last_touched_by: { handle: "alex_designer" },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    // Default verifyInterval is 24h
+    const cache = new CacheManager(tmpDir);
+    assert.deepEqual(cache.getVerifyInterval(), { value: 24, unit: "h" });
+
+    const client = new FigmaClient({
+      cacheManager: cache,
+      token: "test-token",
+      fetchImpl: mockFetch,
+    });
+
+    const blockUrl = "https://www.figma.com/design/FileVerify/Design?node-id=10-100";
+
+    // 1. Initial cache_design -> 1 /nodes call
+    await handleCacheDesign({ url: blockUrl }, client);
+    assert.equal(apiCalls.length, 1);
+
+    // 2. Immediate get_block (< 24h) -> 0 /meta calls
+    const freshBlockOut = await handleGetBlock({ url: blockUrl }, client);
+    assert.equal(apiCalls.length, 1, "No /meta call when within 24h verification interval");
+    assert.doesNotMatch(freshBlockOut, /OUTDATED/);
+
+    // 3. Simulate 25 hours passing by backdating lastVerifiedAt & fetchedAt in the cached envelope
+    const cacheFilePath = path.join(tmpDir, "FileVerify", "10_100.json");
+    const envRaw = JSON.parse(await fs.readFile(cacheFilePath, "utf-8"));
+    const twentyFiveHoursAgo = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    envRaw.fetchedAt = twentyFiveHoursAgo;
+    envRaw.lastVerifiedAt = twentyFiveHoursAgo;
+    await fs.writeFile(cacheFilePath, JSON.stringify(envRaw, null, 2), "utf-8");
+
+    // 4. Call get_block after 25h when remote design has NOT changed -> 1 /meta call, updates lastVerifiedAt
+    const verifiedBlockOut = await handleGetBlock({ url: blockUrl }, client);
+    assert.equal(apiCalls.length, 2, "1 lightweight /meta call after 24h elapsed");
+    assert.ok(apiCalls[1].endsWith("/meta"));
+    assert.match(verifiedBlockOut, /verified up-to-date/);
+    assert.doesNotMatch(verifiedBlockOut, /WARNING: Cached design is OUTDATED/);
+
+    // Next immediate call does NOT call /meta again because lastVerifiedAt was refreshed
+    await handleGetBlock({ url: blockUrl }, client);
+    assert.equal(apiCalls.length, 2, "0 new /meta calls for next 24h after successful verification");
+
+    // 5. Simulate 25h passing again AND remote design being updated in Figma
+    const envRaw2 = JSON.parse(await fs.readFile(cacheFilePath, "utf-8"));
+    envRaw2.lastVerifiedAt = twentyFiveHoursAgo;
+    await fs.writeFile(cacheFilePath, JSON.stringify(envRaw2, null, 2), "utf-8");
+
+    remoteLastTouchedAt = "2026-11-23T11:30:00Z";
+    remoteVersion = "v2";
+
+    const outdatedBlockOut = await handleGetBlock({ url: blockUrl }, client);
+    assert.equal(apiCalls.length, 3, "Only 1 lightweight /meta call — NO automatic /nodes refresh!");
+    assert.ok(apiCalls[2].endsWith("/meta"));
+    assert.match(outdatedBlockOut, /WARNING: Cached design is OUTDATED/);
+    assert.match(outdatedBlockOut, /2026-11-23T11:30:00Z/);
+    assert.match(outdatedBlockOut, /alex_designer/);
+    assert.match(outdatedBlockOut, /Cache was \*\*not\*\* updated automatically/);
+
+    // 6. Explicit check_cache tool checks freshness on demand (even within 24h) without overwriting cache
+    const checkReport = await handleCheckCache({ url: blockUrl }, client);
+    assert.equal(apiCalls.length, 4, "Explicit check_cache makes 1 /meta call");
+    assert.match(checkReport, /Outdated:\*\* 1/);
+    assert.match(checkReport, /Status:\*\* `OUTDATED`/);
+
+    // Also test check_cache for a link that is not in cache
+    const uncachedReport = await handleCheckCache(
+      { url: "https://www.figma.com/design/FileVerify/Design?node-id=999-999" },
+      client
+    );
+    assert.match(uncachedReport, /NOT IN CACHE/);
   });
 });

@@ -8,16 +8,21 @@ import {
 import { CacheManager } from "./cache.js";
 import {
   AssetTypesFilter,
+  CacheCheckItemResult,
   CacheMetadata,
   CachedNodeEnvelope,
+  CheckCacheInput,
+  DesignVerificationStatus,
   DiscoveredAsset,
   FigmaFileImagesApiResponse,
+  FigmaFileMetaApiResponse,
   FigmaNode,
   FigmaNodesApiResponse,
   FigmaRenderImagesApiResponse,
   ResolvedAssetResult,
   ResolvedNodeResult,
 } from "./types.js";
+import { extractViewportEntries } from "./url-parser.js";
 
 export class FigmaApiError extends Error {
   public readonly statusCode?: number;
@@ -110,6 +115,44 @@ export class FigmaClient {
             `[figma-cache-design-mcp] Cache HIT (subtree): node "${nodeId}" extracted from cached parent "${cached.parentNodeId}" (${fileKey})`
           );
         }
+
+        // If verification interval (e.g. 24h) has elapsed since lastVerifiedAt / fetchedAt,
+        // perform a lightweight metadata check without overwriting the cache.
+        if (this.cache.needsVerification(cached)) {
+          try {
+            const remoteMeta = await this.fetchFileMeta(fileKey);
+            const checkedAt = new Date().toISOString();
+            const verification = this.evaluateFreshness(
+              cached,
+              remoteMeta,
+              checkedAt
+            );
+            cached.verification = verification;
+
+            if (!verification.isOutdated) {
+              const targetEnvNodeId = cached.envelopeNodeId ?? nodeId;
+              await this.cache.updateVerificationTimestamp(
+                fileKey,
+                targetEnvNodeId,
+                checkedAt
+              );
+              cached.lastVerifiedAt = checkedAt;
+              console.error(
+                `[figma-cache-design-mcp] Cache freshness verified (up-to-date) for file "${fileKey}".`
+              );
+            } else {
+              console.error(
+                `[figma-cache-design-mcp] WARNING: Cached design for node "${nodeId}" (${fileKey}) is OUTDATED (Figma lastModified: ${verification.remoteLastModified ?? "unknown"}, cached: ${verification.cachedLastModified ?? cached.fetchedAt}). Returning cached design with warning; awaiting user confirmation to refresh.`
+              );
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(
+              `[figma-cache-design-mcp] Skipping background freshness verification for "${fileKey}": ${msg}`
+            );
+          }
+        }
+
         return cached;
       }
 
@@ -152,12 +195,17 @@ export class FigmaClient {
       );
     }
 
+    const remoteVersion = data.version ?? data.Version;
     const envelope = await this.cache.set(
       fileKey,
       nodeEntry.document.id || nodeId,
       nodeEntry.document,
       data.name,
-      metadata
+      {
+        ...metadata,
+        ...(data.lastModified ? { lastModified: data.lastModified } : {}),
+        ...(remoteVersion ? { version: remoteVersion } : {}),
+      }
     );
 
     console.error(
@@ -169,9 +217,315 @@ export class FigmaClient {
     return {
       document: nodeEntry.document,
       source: "figma-api",
+      envelopeNodeId: envelope.nodeId,
       fetchedAt: envelope.fetchedAt,
+      ...(envelope.lastVerifiedAt
+        ? { lastVerifiedAt: envelope.lastVerifiedAt }
+        : {}),
+      ...(envelope.lastModified ? { lastModified: envelope.lastModified } : {}),
+      ...(envelope.version ? { version: envelope.version } : {}),
       ...(data.name ? { fileName: data.name } : {}),
     };
+  }
+
+  /**
+   * Fetches lightweight file metadata via GET /v1/files/:fileKey/meta (Tier 3 endpoint).
+   */
+  public async fetchFileMeta(fileKey: string): Promise<{
+    name?: string;
+    lastModified?: string;
+    version?: string;
+    lastTouchedBy?: string;
+  }> {
+    const url = `https://api.figma.com/v1/files/${encodeURIComponent(
+      fileKey
+    )}/meta`;
+    const resp = await this.fetchFigmaJson<FigmaFileMetaApiResponse>(
+      url,
+      fileKey,
+      "file metadata"
+    );
+
+    const lastModified =
+      resp.file?.last_touched_at ??
+      resp.file?.lastModified ??
+      resp.last_touched_at ??
+      resp.lastModified;
+    const version = resp.file?.version ?? resp.version;
+    const name = resp.file?.name ?? resp.name;
+    const lastTouchedBy = resp.file?.last_touched_by?.handle;
+
+    return {
+      ...(name ? { name } : {}),
+      ...(lastModified ? { lastModified } : {}),
+      ...(version ? { version } : {}),
+      ...(lastTouchedBy ? { lastTouchedBy } : {}),
+    };
+  }
+
+  /**
+   * Compares cached timestamps/version with remote file metadata to determine if the cached design is outdated.
+   */
+  public evaluateFreshness(
+    cached: {
+      fetchedAt: string;
+      lastModified?: string;
+      version?: string;
+    },
+    remote: {
+      lastModified?: string;
+      version?: string;
+      lastTouchedBy?: string;
+    },
+    checkedAt = new Date().toISOString()
+  ): DesignVerificationStatus {
+    let isOutdated = false;
+
+    if (cached.lastModified && remote.lastModified) {
+      const cachedTime = new Date(cached.lastModified).getTime();
+      const remoteTime = new Date(remote.lastModified).getTime();
+      if (!isNaN(cachedTime) && !isNaN(remoteTime)) {
+        isOutdated = remoteTime > cachedTime;
+      } else {
+        isOutdated = remote.lastModified !== cached.lastModified;
+      }
+    } else if (cached.version && remote.version) {
+      isOutdated = remote.version !== cached.version;
+    } else if (remote.lastModified) {
+      const fetchedTime = new Date(cached.fetchedAt).getTime();
+      const remoteTime = new Date(remote.lastModified).getTime();
+      if (!isNaN(fetchedTime) && !isNaN(remoteTime)) {
+        isOutdated = remoteTime > fetchedTime;
+      }
+    }
+
+    return {
+      checkedAt,
+      isOutdated,
+      cachedFetchedAt: cached.fetchedAt,
+      ...(cached.lastModified
+        ? { cachedLastModified: cached.lastModified }
+        : {}),
+      ...(remote.lastModified
+        ? { remoteLastModified: remote.lastModified }
+        : {}),
+      ...(cached.version ? { cachedVersion: cached.version } : {}),
+      ...(remote.version ? { remoteVersion: remote.version } : {}),
+      ...(remote.lastTouchedBy
+        ? { lastTouchedBy: remote.lastTouchedBy }
+        : {}),
+    };
+  }
+
+  /**
+   * Explicitly checks whether cached designs (by links, fileKey, or all cached designs)
+   * are up-to-date or outdated compared to Figma via lightweight /v1/files/:fileKey/meta calls.
+   * Never overwrites or updates the cached design automatically.
+   */
+  public async checkCache(
+    input: CheckCacheInput = {}
+  ): Promise<CacheCheckItemResult[]> {
+    const hasLinks = Boolean(
+      (input.desktop && input.desktop.trim()) ||
+        (input.mobile && input.mobile.trim()) ||
+        (input.url && input.url.trim()) ||
+        (input.urls && input.urls.some((u) => u && u.trim()))
+    );
+
+    interface TargetCheckItem {
+      fileKey: string;
+      nodeId: string;
+      nodeName: string;
+      nodeType: string;
+      envelopeNodeId?: string;
+      fileName?: string;
+      originalUrl?: string;
+      label?: "desktop" | "mobile" | "default";
+      fetchedAt?: string;
+      lastVerifiedAt?: string;
+      lastModified?: string;
+      version?: string;
+      notCached?: boolean;
+    }
+
+    const targets: TargetCheckItem[] = [];
+
+    if (hasLinks) {
+      const entries = extractViewportEntries(input);
+      for (const entry of entries) {
+        const cached = await this.cache.get(
+          entry.parsed.fileKey,
+          entry.parsed.nodeId
+        );
+        if (!cached) {
+          targets.push({
+            fileKey: entry.parsed.fileKey,
+            nodeId: entry.parsed.nodeId,
+            nodeName: "Not in cache",
+            nodeType: "UNKNOWN",
+            originalUrl: entry.rawUrl,
+            label: entry.label,
+            notCached: true,
+          });
+        } else {
+          targets.push({
+            fileKey: entry.parsed.fileKey,
+            nodeId: cached.document.id,
+            nodeName: cached.document.name,
+            nodeType: cached.document.type,
+            envelopeNodeId: cached.envelopeNodeId ?? cached.document.id,
+            fileName: cached.fileName,
+            originalUrl: entry.rawUrl,
+            label: entry.label,
+            fetchedAt: cached.fetchedAt,
+            lastVerifiedAt: cached.lastVerifiedAt,
+            lastModified: cached.lastModified,
+            version: cached.version,
+          });
+        }
+      }
+    } else {
+      const envelopes = await this.cache.list(input.fileKey);
+      for (const env of envelopes) {
+        targets.push({
+          fileKey: env.fileKey,
+          nodeId: env.nodeId,
+          nodeName: env.document.name,
+          nodeType: env.document.type,
+          envelopeNodeId: env.nodeId,
+          fileName: env.fileName,
+          originalUrl: env.originalUrl,
+          label: env.label,
+          fetchedAt: env.fetchedAt,
+          lastVerifiedAt: env.lastVerifiedAt,
+          lastModified: env.lastModified,
+          version: env.version,
+        });
+      }
+    }
+
+    // Fetch /meta once per unique fileKey among cached items
+    const uniqueFileKeys = Array.from(
+      new Set(targets.filter((t) => !t.notCached).map((t) => t.fileKey))
+    );
+
+    const metaByFile = new Map<
+      string,
+      {
+        meta?: {
+          name?: string;
+          lastModified?: string;
+          version?: string;
+          lastTouchedBy?: string;
+        };
+        error?: string;
+      }
+    >();
+
+    for (const fk of uniqueFileKeys) {
+      try {
+        const meta = await this.fetchFileMeta(fk);
+        metaByFile.set(fk, { meta });
+      } catch (err) {
+        metaByFile.set(fk, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    const checkedAt = new Date().toISOString();
+    const results: CacheCheckItemResult[] = [];
+
+    for (const target of targets) {
+      if (target.notCached || !target.fetchedAt) {
+        results.push({
+          fileKey: target.fileKey,
+          nodeId: target.nodeId,
+          nodeName: target.nodeName,
+          nodeType: target.nodeType,
+          ...(target.originalUrl ? { originalUrl: target.originalUrl } : {}),
+          ...(target.label ? { label: target.label } : {}),
+          status: "not-cached",
+        });
+        continue;
+      }
+
+      const metaEntry = metaByFile.get(target.fileKey);
+      if (!metaEntry || metaEntry.error || !metaEntry.meta) {
+        results.push({
+          fileKey: target.fileKey,
+          nodeId: target.nodeId,
+          nodeName: target.nodeName,
+          nodeType: target.nodeType,
+          ...(target.fileName ? { fileName: target.fileName } : {}),
+          ...(target.originalUrl ? { originalUrl: target.originalUrl } : {}),
+          ...(target.label ? { label: target.label } : {}),
+          status: "error",
+          fetchedAt: target.fetchedAt,
+          ...(target.lastVerifiedAt
+            ? { lastVerifiedAt: target.lastVerifiedAt }
+            : {}),
+          ...(target.lastModified
+            ? { cachedLastModified: target.lastModified }
+            : {}),
+          ...(target.version ? { cachedVersion: target.version } : {}),
+          error: metaEntry?.error ?? "Unknown metadata check error",
+        });
+        continue;
+      }
+
+      const verification = this.evaluateFreshness(
+        {
+          fetchedAt: target.fetchedAt,
+          lastModified: target.lastModified,
+          version: target.version,
+        },
+        metaEntry.meta,
+        checkedAt
+      );
+
+      if (!verification.isOutdated && target.envelopeNodeId) {
+        await this.cache.updateVerificationTimestamp(
+          target.fileKey,
+          target.envelopeNodeId,
+          checkedAt
+        );
+      }
+
+      results.push({
+        fileKey: target.fileKey,
+        nodeId: target.nodeId,
+        nodeName: target.nodeName,
+        nodeType: target.nodeType,
+        ...(target.fileName || metaEntry.meta.name
+          ? { fileName: target.fileName ?? metaEntry.meta.name }
+          : {}),
+        ...(target.originalUrl ? { originalUrl: target.originalUrl } : {}),
+        ...(target.label ? { label: target.label } : {}),
+        status: verification.isOutdated ? "outdated" : "up-to-date",
+        fetchedAt: target.fetchedAt,
+        lastVerifiedAt: verification.isOutdated
+          ? target.lastVerifiedAt
+          : checkedAt,
+        ...(verification.cachedLastModified
+          ? { cachedLastModified: verification.cachedLastModified }
+          : {}),
+        ...(verification.remoteLastModified
+          ? { remoteLastModified: verification.remoteLastModified }
+          : {}),
+        ...(verification.cachedVersion
+          ? { cachedVersion: verification.cachedVersion }
+          : {}),
+        ...(verification.remoteVersion
+          ? { remoteVersion: verification.remoteVersion }
+          : {}),
+        ...(verification.lastTouchedBy
+          ? { lastTouchedBy: verification.lastTouchedBy }
+          : {}),
+      });
+    }
+
+    return results;
   }
 
   /**

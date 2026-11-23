@@ -1,6 +1,8 @@
 import {
+  CacheCheckItemResult,
   CachedNodeEnvelope,
   CleanCacheResult,
+  DesignVerificationStatus,
   FigmaColor,
   FigmaEffect,
   FigmaNode,
@@ -566,13 +568,46 @@ function formatViewportHeading(label: ViewportEntry["label"]): string {
 }
 
 function formatCacheSourceBadge(result: ResolvedNodeResult): string {
+  let base = "";
   if (result.source === "cache-direct") {
-    return `cache (direct, fetched ${result.fetchedAt})`;
+    base = `cache (direct, fetched ${result.fetchedAt})`;
+  } else if (result.source === "cache-subtree") {
+    base = `cache (from parent page ${result.parentNodeId}, fetched ${result.fetchedAt})`;
+  } else {
+    return `figma-api (LIVE API REQUEST, cached at ${result.fetchedAt})`;
   }
-  if (result.source === "cache-subtree") {
-    return `cache (from parent page ${result.parentNodeId}, fetched ${result.fetchedAt})`;
+
+  if (result.verification) {
+    if (result.verification.isOutdated) {
+      return `${base} — ⚠️ OUTDATED (updated in Figma at ${result.verification.remoteLastModified ?? "newer version"})`;
+    }
+    return `${base} — ✅ verified up-to-date`;
   }
-  return `figma-api (LIVE API REQUEST, cached at ${result.fetchedAt})`;
+  return base;
+}
+
+function formatVerificationWarningLines(
+  verification?: DesignVerificationStatus
+): string[] {
+  if (!verification || !verification.isOutdated) {
+    return [];
+  }
+
+  const remoteInfo = verification.remoteLastModified
+    ? `**${verification.remoteLastModified}**`
+    : `version **${verification.remoteVersion ?? "newer"}**`;
+  const byInfo = verification.lastTouchedBy
+    ? ` by **${verification.lastTouchedBy}**`
+    : "";
+  const cachedInfo =
+    verification.cachedLastModified ?? verification.cachedFetchedAt;
+
+  return [
+    `> ⚠️ **WARNING: Cached design is OUTDATED!**`,
+    `> The design in Figma was updated on ${remoteInfo}${byInfo} (cached version is from **${cachedInfo}**).`,
+    `> Cache was **not** updated automatically. Ask the user if they want to update the cache, and if confirmed, re-run with \`refresh: true\`.`,
+    "",
+  ];
 }
 
 /**
@@ -595,6 +630,7 @@ export function formatOutlineSection(
 
   const lines: string[] = [
     heading,
+    ...formatVerificationWarningLines(result.verification),
     `- **Root Node:** \`${doc.id}\` "${doc.name}" [${doc.type}]${rootSize}`,
     `- **File Key:** \`${entry.parsed.fileKey}\``,
     `- **Source:** ${formatCacheSourceBadge(result)}`,
@@ -687,6 +723,7 @@ export function formatBlockSection(
 
   return [
     heading,
+    ...formatVerificationWarningLines(result.verification),
     `- **File Key:** \`${entry.parsed.fileKey}\` | **Node ID:** \`${doc.id}\` | **Source:** ${formatCacheSourceBadge(result)}`,
     "",
     ...tokenLines,
@@ -723,6 +760,7 @@ export function formatCacheSection(
 
   const lines: string[] = [
     heading,
+    ...formatVerificationWarningLines(result.verification),
     `- **Node:** \`${doc.id}\` "${doc.name}" [\`${doc.type}\`]${rootSize}`,
     `- **File Key:** \`${entry.parsed.fileKey}\`${result.fileName ? ` ("${result.fileName}")` : ""}`,
     `- **Status:** ${formatCacheSourceBadge(result)}`,
@@ -828,15 +866,22 @@ function formatBytes(bytes: number): string {
  */
 export function formatAssetsReport(
   results: ResolvedAssetResult[],
-  options?: { outputDir?: string; types?: string }
+  options?: {
+    outputDir?: string;
+    types?: string;
+    verifications?: DesignVerificationStatus[];
+  }
 ): string {
   const total = results.length;
   const fromCache = results.filter((r) => !r.error && r.source === "cache").length;
   const fromApi = results.filter((r) => !r.error && r.source === "figma-api").length;
   const failed = results.filter((r) => Boolean(r.error)).length;
 
+  const outdatedVerification = options?.verifications?.find((v) => v.isOutdated);
+
   const lines: string[] = [
     `## Extracted Figma Assets (${total})`,
+    ...formatVerificationWarningLines(outdatedVerification),
     `- **From Cache (0 API calls):** ${fromCache} | **Fetched from Figma API:** ${fromApi}${failed > 0 ? ` | **Failed:** ${failed}` : ""}`,
   ];
 
@@ -874,6 +919,70 @@ export function formatAssetsReport(
       `- **[${a.nodeId}]** \`${kindBadge}\` **"${a.name}"** (${sizeDim}, ${formatBytes(
         item.sizeBytes
       )}, ${sourceBadge})  \n  File: \`${filePath}\``
+    );
+  }
+
+  return lines.join("\n");
+}
+
+/**
+ * Formats the report for the check_cache tool.
+ */
+export function formatCacheCheckReport(items: CacheCheckItemResult[]): string {
+  if (items.length === 0) {
+    return "## Cache Freshness Check (0)\n\n_No cached designs found to check. Use `cache_design`, `get_outline`, or `get_block` to cache designs first._";
+  }
+
+  const upToDateCount = items.filter((i) => i.status === "up-to-date").length;
+  const outdatedCount = items.filter((i) => i.status === "outdated").length;
+  const notCachedCount = items.filter((i) => i.status === "not-cached").length;
+  const errorCount = items.filter((i) => i.status === "error").length;
+
+  const lines: string[] = [
+    `## Cache Freshness Check (${items.length})`,
+    `- **Up to Date:** ${upToDateCount} | **Outdated:** ${outdatedCount}${notCachedCount > 0 ? ` | **Not in Cache:** ${notCachedCount}` : ""}${errorCount > 0 ? ` | **Errors:** ${errorCount}` : ""}`,
+  ];
+
+  if (outdatedCount > 0) {
+    lines.push(
+      "",
+      `> ⚠️ **${outdatedCount} cached design(s) are OUTDATED.**`,
+      `> The design in Figma has been updated since the cache was created. Cache was **not** updated automatically.`,
+      `> Ask the user if they want to update the cache, and if confirmed, re-run \`cache_design\`, \`get_outline\`, or \`get_block\` with \`refresh: true\`.`
+    );
+  }
+
+  lines.push("", "### Results:");
+
+  for (const item of items) {
+    const fileLabel = item.fileName ? ` ("${item.fileName}")` : "";
+    const labelBadge =
+      item.label && item.label !== "default" ? ` [${item.label}]` : "";
+
+    if (item.status === "not-cached") {
+      lines.push(
+        `- ⚪ **[${item.nodeId}]**${labelBadge} — File: \`${item.fileKey}\` | **Status:** \`NOT IN CACHE\` (not downloaded yet)`
+      );
+      continue;
+    }
+
+    if (item.status === "error") {
+      lines.push(
+        `- ❌ **[${item.nodeId}]** \`${item.nodeType}\` **"${item.nodeName}"**${labelBadge} — File: \`${item.fileKey}\`${fileLabel} | **Status:** \`ERROR\` (${item.error})`
+      );
+      continue;
+    }
+
+    if (item.status === "outdated") {
+      const byInfo = item.lastTouchedBy ? ` by ${item.lastTouchedBy}` : "";
+      lines.push(
+        `- ⚠️ **[${item.nodeId}]** \`${item.nodeType}\` **"${item.nodeName}"**${labelBadge} — File: \`${item.fileKey}\`${fileLabel}  \n  **Status:** \`OUTDATED\` | Cached: \`${item.cachedLastModified ?? item.fetchedAt}\` (fetched \`${item.fetchedAt}\`) → Figma Updated: \`${item.remoteLastModified ?? "newer version"}\`${byInfo}`
+      );
+      continue;
+    }
+
+    lines.push(
+      `- ✅ **[${item.nodeId}]** \`${item.nodeType}\` **"${item.nodeName}"**${labelBadge} — File: \`${item.fileKey}\`${fileLabel}  \n  **Status:** \`UP TO DATE\` | Cached: \`${item.fetchedAt}\` | Figma Last Modified: \`${item.remoteLastModified ?? item.cachedLastModified ?? "n/a"}\` | Verified: \`${item.lastVerifiedAt}\``
     );
   }
 

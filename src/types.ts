@@ -185,6 +185,7 @@ export interface FigmaNodesApiResponse {
   name?: string;
   lastModified?: string;
   Version?: string;
+  version?: string;
   nodes: Record<
     string,
     | {
@@ -194,6 +195,23 @@ export interface FigmaNodesApiResponse {
       }
     | null
   >;
+}
+
+export interface FigmaFileMetaApiResponse {
+  file?: {
+    name?: string;
+    last_touched_at?: string;
+    lastModified?: string;
+    version?: string;
+    last_touched_by?: {
+      id?: string;
+      handle?: string;
+    };
+  };
+  name?: string;
+  last_touched_at?: string;
+  lastModified?: string;
+  version?: string;
 }
 
 export interface ParsedFigmaUrl {
@@ -206,6 +224,9 @@ export interface CachedNodeEnvelope {
   fileKey: string;
   nodeId: string;
   fetchedAt: string;
+  lastVerifiedAt?: string;
+  lastModified?: string;
+  version?: string;
   fileName?: string;
   originalUrl?: string;
   label?: "desktop" | "mobile" | "default";
@@ -215,14 +236,32 @@ export interface CachedNodeEnvelope {
 export interface CacheMetadata {
   originalUrl?: string;
   label?: "desktop" | "mobile" | "default";
+  lastModified?: string;
+  version?: string;
+}
+
+export interface DesignVerificationStatus {
+  checkedAt: string;
+  isOutdated: boolean;
+  cachedFetchedAt: string;
+  cachedLastModified?: string;
+  remoteLastModified?: string;
+  cachedVersion?: string;
+  remoteVersion?: string;
+  lastTouchedBy?: string;
 }
 
 export interface ResolvedNodeResult {
   document: FigmaNode;
   source: "cache-direct" | "cache-subtree" | "figma-api";
   parentNodeId?: string;
+  envelopeNodeId?: string;
   fetchedAt: string;
+  lastVerifiedAt?: string;
+  lastModified?: string;
+  version?: string;
   fileName?: string;
+  verification?: DesignVerificationStatus;
 }
 
 export interface ViewportLinksInput {
@@ -237,6 +276,33 @@ export interface ListCacheInput {
   fileKey?: string;
 }
 
+export interface CheckCacheInput {
+  desktop?: string;
+  mobile?: string;
+  url?: string;
+  urls?: string[];
+  fileKey?: string;
+}
+
+export interface CacheCheckItemResult {
+  fileKey: string;
+  nodeId: string;
+  nodeName: string;
+  nodeType: string;
+  fileName?: string;
+  originalUrl?: string;
+  label?: "desktop" | "mobile" | "default";
+  status: "up-to-date" | "outdated" | "not-cached" | "error";
+  fetchedAt?: string;
+  lastVerifiedAt?: string;
+  cachedLastModified?: string;
+  remoteLastModified?: string;
+  cachedVersion?: string;
+  remoteVersion?: string;
+  lastTouchedBy?: string;
+  error?: string;
+}
+
 export type TtlUnit = "s" | "m" | "h" | "d";
 
 export interface CacheTtlConfig {
@@ -248,6 +314,7 @@ export interface CacheManagerConfig {
   cacheDir?: string;
   autoCleanup?: boolean;
   ttl?: CacheTtlConfig;
+  verifyInterval?: CacheTtlConfig | string | false | null;
 }
 
 export interface CleanCacheResult {

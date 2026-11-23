@@ -4,6 +4,7 @@ import { FigmaClient } from "./figma-client.js";
 import {
   formatAssetsReport,
   formatBlockSection,
+  formatCacheCheckReport,
   formatCacheSection,
   formatCachedList,
   formatCleanCacheSummary,
@@ -11,6 +12,8 @@ import {
 } from "./formatter.js";
 import {
   CacheDesignInput,
+  CheckCacheInput,
+  DesignVerificationStatus,
   GetAssetsInput,
   ListCacheInput,
   ViewportLinksInput,
@@ -92,6 +95,31 @@ const cleanCacheSchemaShape = {
     ),
 };
 
+const checkCacheSchemaShape = {
+  desktop: z
+    .string()
+    .optional()
+    .describe("Optional Figma link to the desktop version to check in cache"),
+  mobile: z
+    .string()
+    .optional()
+    .describe("Optional Figma link to the mobile version to check in cache"),
+  url: z
+    .string()
+    .optional()
+    .describe("Optional single Figma link to check in cache"),
+  urls: z
+    .array(z.string())
+    .optional()
+    .describe("Optional list of Figma links to check in cache"),
+  fileKey: z
+    .string()
+    .optional()
+    .describe(
+      "Optional Figma fileKey to check all cached designs for (if no links or fileKey are provided, checks all cached designs)"
+    ),
+};
+
 /**
  * Core handler for cache_design tool.
  * Downloads designs (whole pages or individual blocks/parts) and stores them in local cache.
@@ -143,6 +171,7 @@ export async function handleGetAssets(
 ): Promise<string> {
   const entries = extractViewportEntries(input);
   const resolvedItems: Array<{ fileKey: string; document: import("./types.js").FigmaNode }> = [];
+  const verifications: DesignVerificationStatus[] = [];
 
   for (const entry of entries) {
     const resolved = await client.resolveNode(
@@ -158,6 +187,9 @@ export async function handleGetAssets(
       fileKey: entry.parsed.fileKey,
       document: resolved.document,
     });
+    if (resolved.verification) {
+      verifications.push(resolved.verification);
+    }
   }
 
   const assets = await client.fetchAssetsForNodes(resolvedItems, {
@@ -169,7 +201,21 @@ export async function handleGetAssets(
   return formatAssetsReport(assets, {
     outputDir: input.outputDir,
     types: input.types ?? "all",
+    verifications,
   });
+}
+
+/**
+ * Core handler for check_cache tool.
+ * Checks whether cached designs are up-to-date or outdated compared to Figma via lightweight /meta calls.
+ * Never overwrites or updates the cache automatically.
+ */
+export async function handleCheckCache(
+  input: CheckCacheInput,
+  client: FigmaClient
+): Promise<string> {
+  const results = await client.checkCache(input);
+  return formatCacheCheckReport(results);
 }
 
 /**
@@ -362,6 +408,26 @@ export function createFigmaBlockServer(client = new FigmaClient()): McpServer {
     async (args) => {
       try {
         const output = await handleGetAssets(args, client);
+        return {
+          content: [{ type: "text", text: output }],
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Error: ${message}` }],
+        };
+      }
+    }
+  );
+
+  server.tool(
+    "check_cache",
+    "Checks whether cached Figma designs (by link, fileKey, or all cached files) are up-to-date or outdated compared to the live Figma file using a lightweight metadata request (/v1/files/:fileKey/meta). Does NOT update or overwrite the cache automatically — returns the freshness status so the user can decide whether to refresh.",
+    checkCacheSchemaShape,
+    async (args) => {
+      try {
+        const output = await handleCheckCache(args, client);
         return {
           content: [{ type: "text", text: output }],
         };

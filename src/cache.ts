@@ -97,11 +97,14 @@ export class CacheManager {
   private readonly autoCleanup: boolean;
   private readonly ttl?: CacheTtlConfig;
   private readonly ttlMs?: number;
+  private readonly verifyInterval?: CacheTtlConfig;
+  private readonly verifyIntervalMs?: number;
 
   constructor(config?: string | CacheManagerConfig) {
     let customDir: string | undefined;
     let autoCleanupSetting: boolean | undefined;
     let ttlSetting: CacheTtlConfig | undefined;
+    let verifyIntervalRaw: CacheTtlConfig | string | false | null | undefined;
 
     if (typeof config === "string") {
       customDir = config;
@@ -109,6 +112,7 @@ export class CacheManager {
       customDir = config.cacheDir;
       autoCleanupSetting = config.autoCleanup;
       ttlSetting = config.ttl ? parseTtlConfig(config.ttl) : undefined;
+      verifyIntervalRaw = config.verifyInterval;
     }
 
     const rawDir =
@@ -162,6 +166,38 @@ export class CacheManager {
     }
 
     this.ttlMs = this.ttl ? ttlToMs(this.ttl) : undefined;
+
+    // verifyInterval: defaults to 24h ({ value: 24, unit: "h" }) unless explicitly disabled ("0", "false", "off")
+    if (verifyIntervalRaw === false || verifyIntervalRaw === null) {
+      this.verifyInterval = undefined;
+    } else if (verifyIntervalRaw !== undefined) {
+      if (typeof verifyIntervalRaw === "string") {
+        const lower = verifyIntervalRaw.trim().toLowerCase();
+        this.verifyInterval =
+          lower === "false" || lower === "0" || lower === "off" || lower === "none"
+            ? undefined
+            : parseTtlConfig(verifyIntervalRaw) ?? { value: 24, unit: "h" };
+      } else {
+        this.verifyInterval = parseTtlConfig(verifyIntervalRaw);
+      }
+    } else if (process.env.FIGMA_CACHE_VERIFY_INTERVAL !== undefined) {
+      const envVal = process.env.FIGMA_CACHE_VERIFY_INTERVAL.trim().toLowerCase();
+      if (envVal === "false" || envVal === "0" || envVal === "off" || envVal === "none") {
+        this.verifyInterval = undefined;
+      } else {
+        this.verifyInterval =
+          parseTtlConfig(process.env.FIGMA_CACHE_VERIFY_INTERVAL) ?? {
+            value: 24,
+            unit: "h",
+          };
+      }
+    } else {
+      this.verifyInterval = { value: 24, unit: "h" };
+    }
+
+    this.verifyIntervalMs = this.verifyInterval
+      ? ttlToMs(this.verifyInterval)
+      : undefined;
   }
 
   public getCacheDir(): string {
@@ -174,6 +210,40 @@ export class CacheManager {
 
   public getTtl(): CacheTtlConfig | undefined {
     return this.ttl;
+  }
+
+  public getVerifyInterval(): CacheTtlConfig | undefined {
+    return this.verifyInterval;
+  }
+
+  /**
+   * Checks whether a cached item is due for a lightweight remote freshness verification
+   * (e.g., 24h has passed since lastVerifiedAt or fetchedAt).
+   */
+  public needsVerification(
+    info: { fetchedAt: string; lastVerifiedAt?: string },
+    now = Date.now()
+  ): boolean {
+    if (!this.verifyIntervalMs) return false;
+    const baseline = info.lastVerifiedAt || info.fetchedAt;
+    const baselineTime = new Date(baseline).getTime();
+    if (isNaN(baselineTime)) return false;
+    return now - baselineTime >= this.verifyIntervalMs;
+  }
+
+  /**
+   * Updates lastVerifiedAt in a cached envelope on disk when remote check confirms design is unchanged.
+   */
+  public async updateVerificationTimestamp(
+    fileKey: string,
+    nodeId: string,
+    verifiedAt = new Date().toISOString()
+  ): Promise<void> {
+    const filePath = this.getNodeFilePath(fileKey, nodeId);
+    const envelope = await this.readEnvelope(filePath);
+    if (!envelope) return;
+    envelope.lastVerifiedAt = verifiedAt;
+    await fs.writeFile(filePath, JSON.stringify(envelope, null, 2), "utf-8");
   }
 
   /**
@@ -401,7 +471,15 @@ export class CacheManager {
         directCandidate = {
           document: directEnvelope.document,
           source: "cache-direct",
+          envelopeNodeId: directEnvelope.nodeId,
           fetchedAt: directEnvelope.fetchedAt,
+          ...(directEnvelope.lastVerifiedAt
+            ? { lastVerifiedAt: directEnvelope.lastVerifiedAt }
+            : {}),
+          ...(directEnvelope.lastModified
+            ? { lastModified: directEnvelope.lastModified }
+            : {}),
+          ...(directEnvelope.version ? { version: directEnvelope.version } : {}),
           ...(directEnvelope.fileName ? { fileName: directEnvelope.fileName } : {}),
         };
       }
@@ -446,7 +524,15 @@ export class CacheManager {
             document: found,
             source: "cache-subtree",
             parentNodeId: envelope.nodeId,
+            envelopeNodeId: envelope.nodeId,
             fetchedAt: envelope.fetchedAt,
+            ...(envelope.lastVerifiedAt
+              ? { lastVerifiedAt: envelope.lastVerifiedAt }
+              : {}),
+            ...(envelope.lastModified
+              ? { lastModified: envelope.lastModified }
+              : {}),
+            ...(envelope.version ? { version: envelope.version } : {}),
             ...(envelope.fileName ? { fileName: envelope.fileName } : {}),
           };
         }
@@ -475,10 +561,14 @@ export class CacheManager {
     const fileDir = this.getFileDir(fileKey);
     await fs.mkdir(fileDir, { recursive: true });
 
+    const nowIso = new Date().toISOString();
     const envelope: CachedNodeEnvelope = {
       fileKey,
       nodeId,
-      fetchedAt: new Date().toISOString(),
+      fetchedAt: nowIso,
+      lastVerifiedAt: nowIso,
+      ...(metadata?.lastModified ? { lastModified: metadata.lastModified } : {}),
+      ...(metadata?.version ? { version: metadata.version } : {}),
       ...(fileName ? { fileName } : {}),
       ...(metadata?.originalUrl ? { originalUrl: metadata.originalUrl } : {}),
       ...(metadata?.label ? { label: metadata.label } : {}),

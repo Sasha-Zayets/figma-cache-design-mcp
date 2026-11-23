@@ -1,6 +1,6 @@
 {
   "name": "figma-cache-design-mcp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Cache-first Figma MCP server that delivers compact CSS-like block descriptions and design tokens",
   "type": "module",
   "main": "./dist/index.js",
@@ -39,6 +39,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "cache": "node dist/index.js cache",
+    "cache:check": "node dist/index.js check",
     "cache:list": "node dist/index.js list",
     "cache:clean": "node dist/index.js clean",
     "dev": "tsc --watch",

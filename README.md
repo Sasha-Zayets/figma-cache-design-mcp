@@ -40,6 +40,7 @@ Add `figma-cache-design-mcp` to your MCP client configuration file:
 - `FIGMA_PROJECT_ROOT` *(optional)* — Explicit root path of the project when running in non-standard IDE environments (defaults to `WORKSPACE_FOLDER` or `process.cwd()`).
 - `FIGMA_CACHE_AUTO_CLEANUP` *(optional, default: `false`)* — Set to `"true"` to automatically delete files older than TTL. If `false`, files are never deleted automatically.
 - `FIGMA_CACHE_TTL` *(optional, default: stored forever)* — Time to live / retention period. Supported units: `s` (seconds), `m` (minutes), `h` (hours), `d` (days). Examples: `"30d"`, `"12h"`, `"45m"`, `"60s"`, or JSON `'{"value": 30, "unit": "d"}'`. By default, files are stored forever.
+- `FIGMA_CACHE_VERIFY_INTERVAL` *(optional, default: `"24h"`)* — How often cached designs are passively verified against Figma's lightweight `/v1/files/:fileKey/meta` endpoint during MCP tool calls (`get_block`, `get_outline`, `get_assets`, `cache_design`). If the design in Figma was modified after the cache was created, the MCP returns a warning banner without overwriting the cache, allowing the user to decide whether to refresh (`refresh: true`). Set to `"false"` or `"0"` to disable passive verification.
 
 ---
 
@@ -73,10 +74,14 @@ Extracts raster images (`IMAGE` fills) and/or SVG icons from one or more Figma l
   - Downloaded binaries are cached on disk under `<FIGMA_CACHE_DIR>/<fileKey>/assets/` (`refs/` and `nodes/`). Cached assets are served immediately with **0 Figma API calls**.
   - Uncached raster images require only **1 API call per `fileKey`** (`GET /v1/files/:fileKey/images`), and uncached SVG icons are batched (**1 API call per 50 icons**). Binary downloads from S3 do not consume Figma API rate limits.
 
-#### 5. `list_cache`
+#### 5. `check_cache`
+Verifies whether cached Figma designs (by link `url` / `urls` / `desktop` / `mobile`, `fileKey`, or all cached files if omitted) are up-to-date or outdated compared to the live Figma file using a single lightweight `GET /v1/files/:fileKey/meta` request per file.
+- **Never overwrites or updates the cache automatically:** returns `UP TO DATE` or `OUTDATED` (with exact Figma modification timestamp and author) so the user can decide whether to update the cache with `refresh: true`.
+
+#### 6. `list_cache`
 Lists all designs currently stored in the local MCP disk cache (`fileKey?: string` optional filter) along with node IDs, dimensions, timestamps, and ready-to-use URLs.
 
-#### 6. `clean_cache`
+#### 7. `clean_cache`
 Cleans up expired Figma designs from disk cache based on configured TTL (`force?: boolean` to remove all cached JSON and asset files, `fileKey?: string` to target a specific file).
 
 ---
@@ -97,6 +102,10 @@ npx -y figma-cache-design-mcp cache --refresh "https://www.figma.com/design/<fil
 
 # List all designs currently cached on disk
 npx -y figma-cache-design-mcp list
+
+# Check if cached designs are up-to-date or outdated in Figma (without overwriting cache)
+npx -y figma-cache-design-mcp check
+npx -y figma-cache-design-mcp check "https://www.figma.com/design/<fileKey>/...?node-id=10-100"
 
 # Clean expired cache files based on TTL
 npx -y figma-cache-design-mcp clean

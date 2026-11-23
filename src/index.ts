@@ -4,6 +4,7 @@ import { FigmaClient } from "./figma-client.js";
 import {
   createFigmaBlockServer,
   handleCacheDesign,
+  handleCheckCache,
   handleCleanCache,
   handleListCache,
 } from "./server.js";
@@ -36,6 +37,22 @@ async function main(): Promise<void> {
     const fileKey = args[1] && !args[1].startsWith("-") ? args[1] : undefined;
     const output = await handleListCache({ fileKey }, client);
     console.log(output);
+    return;
+  }
+
+  if (subcommand === "check" || (subcommand === "cache" && args[1] === "check")) {
+    const client = new FigmaClient();
+    const checkArgs = subcommand === "check" ? args.slice(1) : args.slice(2);
+    const hasUrl = checkArgs.some((a) => a.startsWith("http://") || a.startsWith("https://"));
+    if (hasUrl) {
+      const input = parseCacheCliArgs(checkArgs);
+      const output = await handleCheckCache(input, client);
+      console.log(output);
+    } else {
+      const fileKey = checkArgs.find((a) => !a.startsWith("-"));
+      const output = await handleCheckCache({ fileKey }, client);
+      console.log(output);
+    }
     return;
   }
 
