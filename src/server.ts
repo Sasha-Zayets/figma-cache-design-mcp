@@ -129,19 +129,24 @@ export async function handleCacheDesign(
   client: FigmaClient
 ): Promise<string> {
   const entries = extractViewportEntries(input);
+  const resolvedList = await client.resolveNodes(
+    entries.map((entry) => ({
+      fileKey: entry.parsed.fileKey,
+      nodeId: entry.parsed.nodeId,
+      metadata: {
+        originalUrl: entry.rawUrl,
+        label: entry.label,
+      },
+    })),
+    Boolean(input.refresh)
+  );
+
   const sections: string[] = [];
   const resolvedItems: Array<{ fileKey: string; document: import("./types.js").FigmaNode }> = [];
 
-  for (const entry of entries) {
-    const resolved = await client.resolveNode(
-      entry.parsed.fileKey,
-      entry.parsed.nodeId,
-      Boolean(input.refresh),
-      {
-        originalUrl: entry.rawUrl,
-        label: entry.label,
-      }
-    );
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const resolved = resolvedList[i];
     resolvedItems.push({
       fileKey: entry.parsed.fileKey,
       document: resolved.document,
@@ -170,19 +175,24 @@ export async function handleGetAssets(
   client: FigmaClient
 ): Promise<string> {
   const entries = extractViewportEntries(input);
+  const resolvedList = await client.resolveNodes(
+    entries.map((entry) => ({
+      fileKey: entry.parsed.fileKey,
+      nodeId: entry.parsed.nodeId,
+      metadata: {
+        originalUrl: entry.rawUrl,
+        label: entry.label,
+      },
+    })),
+    Boolean(input.refresh)
+  );
+
   const resolvedItems: Array<{ fileKey: string; document: import("./types.js").FigmaNode }> = [];
   const verifications: DesignVerificationStatus[] = [];
 
-  for (const entry of entries) {
-    const resolved = await client.resolveNode(
-      entry.parsed.fileKey,
-      entry.parsed.nodeId,
-      Boolean(input.refresh),
-      {
-        originalUrl: entry.rawUrl,
-        label: entry.label,
-      }
-    );
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const resolved = resolvedList[i];
     resolvedItems.push({
       fileKey: entry.parsed.fileKey,
       document: resolved.document,
@@ -248,22 +258,21 @@ export async function handleGetOutline(
   client: FigmaClient
 ): Promise<string> {
   const entries = extractViewportEntries(input);
-  const sections: string[] = [];
-
-  for (const entry of entries) {
-    const resolved = await client.resolveNode(
-      entry.parsed.fileKey,
-      entry.parsed.nodeId,
-      Boolean(input.refresh),
-      {
+  const resolvedList = await client.resolveNodes(
+    entries.map((entry) => ({
+      fileKey: entry.parsed.fileKey,
+      nodeId: entry.parsed.nodeId,
+      metadata: {
         originalUrl: entry.rawUrl,
         label: entry.label,
-      }
-    );
-    sections.push(formatOutlineSection(entry, resolved));
-  }
+      },
+    })),
+    Boolean(input.refresh)
+  );
 
-  return sections.join("\n\n---\n\n");
+  return entries
+    .map((entry, i) => formatOutlineSection(entry, resolvedList[i]))
+    .join("\n\n---\n\n");
 }
 
 /**
@@ -274,22 +283,21 @@ export async function handleGetBlock(
   client: FigmaClient
 ): Promise<string> {
   const entries = extractViewportEntries(input);
-  const sections: string[] = [];
-
-  for (const entry of entries) {
-    const resolved = await client.resolveNode(
-      entry.parsed.fileKey,
-      entry.parsed.nodeId,
-      Boolean(input.refresh),
-      {
+  const resolvedList = await client.resolveNodes(
+    entries.map((entry) => ({
+      fileKey: entry.parsed.fileKey,
+      nodeId: entry.parsed.nodeId,
+      metadata: {
         originalUrl: entry.rawUrl,
         label: entry.label,
-      }
-    );
-    sections.push(formatBlockSection(entry, resolved));
-  }
+      },
+    })),
+    Boolean(input.refresh)
+  );
 
-  return sections.join("\n\n---\n\n");
+  return entries
+    .map((entry, i) => formatBlockSection(entry, resolvedList[i]))
+    .join("\n\n---\n\n");
 }
 
 /**

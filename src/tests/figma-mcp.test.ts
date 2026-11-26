@@ -260,16 +260,20 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
         "99:100": MOCK_MOBILE_HERO_NODE,
       };
 
-      const targetDoc = responseMap[ids];
-      if (!targetDoc) {
-        return new Response(JSON.stringify({ nodes: {} }), { status: 200 });
+      const requestedIds = ids
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const nodes: FigmaNodesApiResponse["nodes"] = {};
+      for (const reqId of requestedIds) {
+        if (responseMap[reqId]) {
+          nodes[reqId] = { document: responseMap[reqId] };
+        }
       }
 
       const payload: FigmaNodesApiResponse = {
         name: "Mock Figma File",
-        nodes: {
-          [ids]: { document: targetDoc },
-        },
+        nodes,
       };
 
       return new Response(JSON.stringify(payload), {
@@ -451,7 +455,7 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
       client
     );
 
-    assert.equal(apiCalls.length, 2, "Should fetch both desktop and mobile parts into cache");
+    assert.equal(apiCalls.length, 1, "Should batch both desktop and mobile parts into a SINGLE API call");
     assert.match(cacheOutput, /## Cached Desktop: "Hero Section" \[10:100\]/);
     assert.match(cacheOutput, /## Cached Mobile: "Hero Section Mobile" \[99:100\]/);
     // Should not dump full CSS layout tree during cache_design
@@ -465,7 +469,7 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
       },
       client
     );
-    assert.equal(apiCalls.length, 2, "Should read both parts directly from cache");
+    assert.equal(apiCalls.length, 1, "Should read both parts directly from cache");
     assert.match(blockOutput, /cache \(direct/);
 
     // 3. Request a smaller sub-part (CTA Button 10:102) inside the cached part (10:100) -> 0 new API calls!
@@ -477,7 +481,7 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
     );
     assert.equal(
       apiCalls.length,
-      2,
+      1,
       "Should extract nested sub-element 10:102 from cached part 10:100 without API calls"
     );
     assert.match(subBlockOutput, /from parent page 10:100/);
@@ -507,7 +511,7 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
     assert.equal(cliArgs.refresh, true);
 
     const cacheRes = await handleCacheDesign(cliArgs, client);
-    assert.equal(apiCalls.length, 2);
+    assert.equal(apiCalls.length, 1, "Should batch multiple URLs from the same fileKey into 1 API call");
     assert.match(cacheRes, /Landing Page Desktop/);
     assert.match(cacheRes, /Hero Section Mobile/);
   });
@@ -587,7 +591,7 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
         assert(err instanceof FigmaApiError);
         assert.equal(err.statusCode, 429);
         assert.match(err.message, /Figma API rate limit exceeded \(429 Too Many Requests\) after 2 retries/);
-        assert.match(err.message, /node-id=0:1/);
+        assert.match(err.message, /batched into 1 request/);
         return true;
       }
     );
@@ -1032,5 +1036,50 @@ describe("Cache-First & Subtree Lookup Scenarios", () => {
       client
     );
     assert.match(uncachedReport, /NOT IN CACHE/);
+  });
+
+  it("Scenario 14: 429 diagnostics (X-Figma-Rate-Limit-Type / Plan-Tier / long Retry-After skips pointless retries)", async () => {
+    let callCount = 0;
+    const sleeps: number[] = [];
+
+    const lowSeat429Fetch = (async () => {
+      callCount++;
+      return new Response(JSON.stringify({ err: "Rate limit exceeded" }), {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": "86400",
+          "X-Figma-Rate-Limit-Type": "low",
+          "X-Figma-Plan-Tier": "starter",
+        },
+      });
+    }) as typeof fetch;
+
+    const diagClient = new FigmaClient({
+      cacheManager,
+      token: "figd_test_token",
+      fetchImpl: lowSeat429Fetch,
+      maxRetries: 3,
+      maxDelayMs: 60000,
+      sleepImpl: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    await assert.rejects(
+      async () => diagClient.resolveNode("FileABC", "0:1"),
+      (err: unknown) => {
+        assert(err instanceof FigmaApiError);
+        assert.equal(err.statusCode, 429);
+        assert.match(err.message, /Retry-After: 86400s \(~1d\)/);
+        assert.match(err.message, /Rate-Limit-Type: low/);
+        assert.match(err.message, /Plan-Tier: starter/);
+        assert.match(err.message, /View\/Collab\/Starter/);
+        return true;
+      }
+    );
+
+    assert.equal(callCount, 1, "Must NOT waste retries when Retry-After exceeds maxDelayMs");
+    assert.equal(sleeps.length, 0, "Must NOT sleep when skipping doomed retries");
   });
 });

@@ -92,10 +92,8 @@ export class FigmaClient {
   }
 
   /**
-   * Resolves a Figma node by (fileKey, nodeId).
-   * - Cache-first unless refresh === true.
-   * - Searches both direct node cache and cached parent subtrees (e.g., pages).
-   * - Calls Figma REST API only on cache miss or explicit refresh.
+   * Resolves a single Figma node by (fileKey, nodeId).
+   * Delegates to resolveNodes().
    */
   public async resolveNode(
     fileKey: string,
@@ -103,129 +101,231 @@ export class FigmaClient {
     refresh = false,
     metadata?: CacheMetadata
   ): Promise<ResolvedNodeResult> {
-    if (!refresh) {
-      const cached = await this.cache.get(fileKey, nodeId);
-      if (cached) {
-        if (cached.source === "cache-direct") {
+    const [result] = await this.resolveNodes(
+      [{ fileKey, nodeId, metadata }],
+      refresh
+    );
+    return result;
+  }
+
+  /**
+   * Resolves one or more Figma nodes with cache-first lookup and per-fileKey API batching.
+   * - Checks local disk cache first (direct + subtree) unless refresh === true.
+   * - Batches all cache-miss (or refreshed) nodeIds belonging to the same fileKey into
+   *   a SINGLE GET /v1/files/:fileKey/nodes?ids=id1,id2,... request.
+   */
+  public async resolveNodes(
+    requests: Array<{
+      fileKey: string;
+      nodeId: string;
+      metadata?: CacheMetadata;
+    }>,
+    refresh = false
+  ): Promise<ResolvedNodeResult[]> {
+    if (requests.length === 0) {
+      return [];
+    }
+
+    const results: Array<ResolvedNodeResult | undefined> = new Array(
+      requests.length
+    );
+    const missingByFile = new Map<
+      string,
+      Array<{ index: number; nodeId: string; metadata?: CacheMetadata }>
+    >();
+
+    // In-call cache for /meta so multiple cached nodes from the same file trigger at most 1 /meta check
+    const metaCache = new Map<
+      string,
+      {
+        name?: string;
+        lastModified?: string;
+        version?: string;
+        lastTouchedBy?: string;
+      } | null
+    >();
+
+    for (let i = 0; i < requests.length; i++) {
+      const { fileKey, nodeId, metadata } = requests[i];
+
+      if (!refresh) {
+        const cached = await this.cache.get(fileKey, nodeId);
+        if (cached) {
+          if (cached.source === "cache-direct") {
+            console.error(
+              `[figma-cache-design-mcp] Cache HIT (direct): node "${nodeId}" found in disk cache (${fileKey})`
+            );
+          } else {
+            console.error(
+              `[figma-cache-design-mcp] Cache HIT (subtree): node "${nodeId}" extracted from cached parent "${cached.parentNodeId}" (${fileKey})`
+            );
+          }
+
+          // Passive 24h freshness verification (at most 1 /meta per fileKey)
+          if (this.cache.needsVerification(cached)) {
+            try {
+              let remoteMeta = metaCache.get(fileKey);
+              if (remoteMeta === undefined) {
+                remoteMeta = await this.fetchFileMeta(fileKey);
+                metaCache.set(fileKey, remoteMeta);
+              }
+              if (remoteMeta) {
+                const checkedAt = new Date().toISOString();
+                const verification = this.evaluateFreshness(
+                  cached,
+                  remoteMeta,
+                  checkedAt
+                );
+                cached.verification = verification;
+
+                if (!verification.isOutdated) {
+                  const targetEnvNodeId = cached.envelopeNodeId ?? nodeId;
+                  await this.cache.updateVerificationTimestamp(
+                    fileKey,
+                    targetEnvNodeId,
+                    checkedAt
+                  );
+                  cached.lastVerifiedAt = checkedAt;
+                  console.error(
+                    `[figma-cache-design-mcp] Cache freshness verified (up-to-date) for file "${fileKey}".`
+                  );
+                } else {
+                  console.error(
+                    `[figma-cache-design-mcp] WARNING: Cached design for node "${nodeId}" (${fileKey}) is OUTDATED (Figma lastModified: ${verification.remoteLastModified ?? "unknown"}, cached: ${verification.cachedLastModified ?? cached.fetchedAt}). Returning cached design with warning; awaiting user confirmation to refresh.`
+                  );
+                }
+              }
+            } catch (err) {
+              metaCache.set(fileKey, null);
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(
+                `[figma-cache-design-mcp] Skipping background freshness verification for "${fileKey}": ${msg}`
+              );
+            }
+          }
+
+          results[i] = cached;
+          continue;
+        }
+
+        const existingCachedNodes = await this.cache.getCachedNodeIds(fileKey);
+        if (existingCachedNodes.length > 0) {
           console.error(
-            `[figma-cache-design-mcp] Cache HIT (direct): node "${nodeId}" found in disk cache (${fileKey})`
+            `[figma-cache-design-mcp] Cache MISS: node "${nodeId}" was NOT found inside locally cached nodes [${existingCachedNodes.join(
+              ", "
+            )}] for file "${fileKey}". Queuing for Figma API request...`
           );
         } else {
           console.error(
-            `[figma-cache-design-mcp] Cache HIT (subtree): node "${nodeId}" extracted from cached parent "${cached.parentNodeId}" (${fileKey})`
+            `[figma-cache-design-mcp] Cache MISS: no local cache found for file "${fileKey}". Queuing node "${nodeId}" for Figma API request...`
+          );
+        }
+      } else {
+        console.error(
+          `[figma-cache-design-mcp] Refresh forced (refresh=true): bypassing cache and queuing Figma API request for node "${nodeId}" (${fileKey})...`
+        );
+      }
+
+      let bucket = missingByFile.get(fileKey);
+      if (!bucket) {
+        bucket = [];
+        missingByFile.set(fileKey, bucket);
+      }
+      bucket.push({ index: i, nodeId, metadata });
+    }
+
+    // Batch fetch missing nodes: 1 Figma API call per unique fileKey
+    for (const [fileKey, items] of missingByFile.entries()) {
+      const uniqueNodeIds = Array.from(new Set(items.map((it) => it.nodeId)));
+      const idsParam = uniqueNodeIds.join(",");
+
+      if (uniqueNodeIds.length > 1) {
+        console.error(
+          `[figma-cache-design-mcp] Batching ${uniqueNodeIds.length} nodes [${uniqueNodeIds.join(
+            ", "
+          )}] for file "${fileKey}" into a SINGLE Figma API request...`
+        );
+      }
+
+      const url = `https://api.figma.com/v1/files/${encodeURIComponent(
+        fileKey
+      )}/nodes?ids=${encodeURIComponent(idsParam)}`;
+
+      const contextLabel =
+        uniqueNodeIds.length === 1
+          ? `node "${uniqueNodeIds[0]}"`
+          : `${uniqueNodeIds.length} batched nodes [${uniqueNodeIds.join(", ")}]`;
+
+      const data = await this.fetchFigmaJson<FigmaNodesApiResponse>(
+        url,
+        fileKey,
+        contextLabel
+      );
+
+      const remoteVersion = data.version ?? data.Version;
+
+      // Cache each unique node once and populate results
+      const savedByNodeId = new Map<string, ResolvedNodeResult>();
+
+      for (const item of items) {
+        const existingResult = savedByNodeId.get(item.nodeId);
+        if (existingResult) {
+          results[item.index] = existingResult;
+          continue;
+        }
+
+        const nodeEntry =
+          data.nodes?.[item.nodeId] ??
+          data.nodes?.[decodeURIComponent(item.nodeId)] ??
+          (uniqueNodeIds.length === 1
+            ? Object.values(data.nodes ?? {})[0]
+            : undefined);
+
+        if (!nodeEntry || !nodeEntry.document) {
+          throw new FigmaApiError(
+            `Node "${item.nodeId}" was not found in file "${fileKey}". Please check the node-id parameter in the URL.`
           );
         }
 
-        // If verification interval (e.g. 24h) has elapsed since lastVerifiedAt / fetchedAt,
-        // perform a lightweight metadata check without overwriting the cache.
-        if (this.cache.needsVerification(cached)) {
-          try {
-            const remoteMeta = await this.fetchFileMeta(fileKey);
-            const checkedAt = new Date().toISOString();
-            const verification = this.evaluateFreshness(
-              cached,
-              remoteMeta,
-              checkedAt
-            );
-            cached.verification = verification;
-
-            if (!verification.isOutdated) {
-              const targetEnvNodeId = cached.envelopeNodeId ?? nodeId;
-              await this.cache.updateVerificationTimestamp(
-                fileKey,
-                targetEnvNodeId,
-                checkedAt
-              );
-              cached.lastVerifiedAt = checkedAt;
-              console.error(
-                `[figma-cache-design-mcp] Cache freshness verified (up-to-date) for file "${fileKey}".`
-              );
-            } else {
-              console.error(
-                `[figma-cache-design-mcp] WARNING: Cached design for node "${nodeId}" (${fileKey}) is OUTDATED (Figma lastModified: ${verification.remoteLastModified ?? "unknown"}, cached: ${verification.cachedLastModified ?? cached.fetchedAt}). Returning cached design with warning; awaiting user confirmation to refresh.`
-              );
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            console.error(
-              `[figma-cache-design-mcp] Skipping background freshness verification for "${fileKey}": ${msg}`
-            );
+        const envelope = await this.cache.set(
+          fileKey,
+          nodeEntry.document.id || item.nodeId,
+          nodeEntry.document,
+          data.name,
+          {
+            ...item.metadata,
+            ...(data.lastModified ? { lastModified: data.lastModified } : {}),
+            ...(remoteVersion ? { version: remoteVersion } : {}),
           }
-        }
-
-        return cached;
-      }
-
-      const existingCachedNodes = await this.cache.getCachedNodeIds(fileKey);
-      if (existingCachedNodes.length > 0) {
-        console.error(
-          `[figma-cache-design-mcp] Cache MISS: node "${nodeId}" was NOT found inside locally cached nodes [${existingCachedNodes.join(
-            ", "
-          )}] for file "${fileKey}". Making live Figma API request...`
         );
-      } else {
+
         console.error(
-          `[figma-cache-design-mcp] Cache MISS: no local cache found for file "${fileKey}". Making live Figma API request for node "${nodeId}"...`
+          `[figma-cache-design-mcp] Successfully fetched and cached node "${nodeEntry.document.id || item.nodeId}" ("${
+            nodeEntry.document.name
+          }", type: ${nodeEntry.document.type}) to disk.`
         );
+
+        const resolved: ResolvedNodeResult = {
+          document: nodeEntry.document,
+          source: "figma-api",
+          envelopeNodeId: envelope.nodeId,
+          fetchedAt: envelope.fetchedAt,
+          ...(envelope.lastVerifiedAt
+            ? { lastVerifiedAt: envelope.lastVerifiedAt }
+            : {}),
+          ...(envelope.lastModified
+            ? { lastModified: envelope.lastModified }
+            : {}),
+          ...(envelope.version ? { version: envelope.version } : {}),
+          ...(data.name ? { fileName: data.name } : {}),
+        };
+
+        savedByNodeId.set(item.nodeId, resolved);
+        results[item.index] = resolved;
       }
-    } else {
-      console.error(
-        `[figma-cache-design-mcp] Refresh forced (refresh=true): bypassing cache and requesting Figma API for node "${nodeId}" (${fileKey})...`
-      );
     }
 
-    const url = `https://api.figma.com/v1/files/${encodeURIComponent(
-      fileKey
-    )}/nodes?ids=${encodeURIComponent(nodeId)}`;
-
-    const data = await this.fetchFigmaJson<FigmaNodesApiResponse>(
-      url,
-      fileKey,
-      `node "${nodeId}"`
-    );
-
-    const nodeEntry =
-      data.nodes?.[nodeId] ??
-      data.nodes?.[decodeURIComponent(nodeId)] ??
-      Object.values(data.nodes ?? {})[0];
-
-    if (!nodeEntry || !nodeEntry.document) {
-      throw new FigmaApiError(
-        `Node "${nodeId}" was not found in file "${fileKey}". Please check the node-id parameter in the URL.`
-      );
-    }
-
-    const remoteVersion = data.version ?? data.Version;
-    const envelope = await this.cache.set(
-      fileKey,
-      nodeEntry.document.id || nodeId,
-      nodeEntry.document,
-      data.name,
-      {
-        ...metadata,
-        ...(data.lastModified ? { lastModified: data.lastModified } : {}),
-        ...(remoteVersion ? { version: remoteVersion } : {}),
-      }
-    );
-
-    console.error(
-      `[figma-cache-design-mcp] Successfully fetched and cached node "${nodeEntry.document.id || nodeId}" ("${
-        nodeEntry.document.name
-      }", type: ${nodeEntry.document.type}) to disk.`
-    );
-
-    return {
-      document: nodeEntry.document,
-      source: "figma-api",
-      envelopeNodeId: envelope.nodeId,
-      fetchedAt: envelope.fetchedAt,
-      ...(envelope.lastVerifiedAt
-        ? { lastVerifiedAt: envelope.lastVerifiedAt }
-        : {}),
-      ...(envelope.lastModified ? { lastModified: envelope.lastModified } : {}),
-      ...(envelope.version ? { version: envelope.version } : {}),
-      ...(data.name ? { fileName: data.name } : {}),
-    };
+    return results as ResolvedNodeResult[];
   }
 
   /**
@@ -528,8 +628,24 @@ export class FigmaClient {
     return results;
   }
 
+  private formatSecondsHuman(seconds: number): string {
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) {
+      const m = Math.floor(seconds / 60);
+      const s = seconds % 60;
+      return s > 0 ? `${m}m ${s}s` : `${m}m`;
+    }
+    if (seconds < 86400) {
+      const h = (seconds / 3600).toFixed(1).replace(/\.0$/, "");
+      return `${h}h`;
+    }
+    const d = (seconds / 86400).toFixed(1).replace(/\.0$/, "");
+    return `${d}d`;
+  }
+
   /**
-   * Executes a GET request against the Figma REST API with automatic 429 retry/backoff.
+   * Executes a GET request against the Figma REST API with automatic 429 retry/backoff
+   * and detailed rate-limit diagnostics.
    */
   private async fetchFigmaJson<T>(
     url: string,
@@ -557,29 +673,51 @@ export class FigmaClient {
         );
       }
 
-      if (response.status === 429 && attempts < this.maxRetries) {
+      if (response.status === 429) {
         const retryAfterHeader = response.headers.get("retry-after");
-        let delayMs = Math.min(
-          this.baseDelayMs * Math.pow(2, attempts) + Math.floor(Math.random() * 300),
-          this.maxDelayMs
-        );
+        const rateLimitType = response.headers.get("x-figma-rate-limit-type");
+        const planTier = response.headers.get("x-figma-plan-tier");
+        const parsedSeconds = retryAfterHeader
+          ? parseInt(retryAfterHeader, 10)
+          : NaN;
 
-        if (retryAfterHeader) {
-          const parsedSeconds = parseInt(retryAfterHeader, 10);
+        // If Figma tells us to wait longer than maxDelayMs (e.g. hours/days on View/Starter seat),
+        // fail immediately instead of wasting minutes on doomed retries.
+        if (
+          !isNaN(parsedSeconds) &&
+          parsedSeconds * 1000 > this.maxDelayMs
+        ) {
+          console.error(
+            `[figma-cache-design-mcp] Figma API rate limit (429) hit for ${contextLabel} in file "${fileKey}" with long Retry-After (${parsedSeconds}s / ~${this.formatSecondsHuman(
+              parsedSeconds
+            )}, type: ${rateLimitType ?? "unknown"}, plan: ${planTier ?? "unknown"}). Skipping retries.`
+          );
+          break;
+        }
+
+        if (attempts < this.maxRetries) {
+          let delayMs = Math.min(
+            this.baseDelayMs * Math.pow(2, attempts) +
+              Math.floor(Math.random() * 300),
+            this.maxDelayMs
+          );
+
           if (!isNaN(parsedSeconds) && parsedSeconds > 0) {
             delayMs = Math.min(parsedSeconds * 1000, this.maxDelayMs);
           }
+
+          console.error(
+            `[figma-cache-design-mcp] Figma API rate limit (429) hit for ${contextLabel} in file "${fileKey}" (type: ${
+              rateLimitType ?? "unknown"
+            }, plan: ${planTier ?? "unknown"}). Retrying in ${(
+              delayMs / 1000
+            ).toFixed(1)}s (attempt ${attempts + 1}/${this.maxRetries})...`
+          );
+
+          await this.sleepImpl(delayMs);
+          attempts++;
+          continue;
         }
-
-        console.error(
-          `[figma-cache-design-mcp] Figma API rate limit (429) hit for ${contextLabel} in file "${fileKey}". Retrying in ${(
-            delayMs / 1000
-          ).toFixed(1)}s (attempt ${attempts + 1}/${this.maxRetries})...`
-        );
-
-        await this.sleepImpl(delayMs);
-        attempts++;
-        continue;
       }
 
       break;
@@ -588,9 +726,16 @@ export class FigmaClient {
     if (!response || !response.ok) {
       const status = response?.status ?? 500;
       const retryAfter = response?.headers.get("retry-after");
+      const rateLimitType = response?.headers.get("x-figma-rate-limit-type");
+      const planTier = response?.headers.get("x-figma-plan-tier");
+      const upgradeLink = response?.headers.get("x-figma-upgrade-link");
+
       let errorDetail = "";
       try {
-        const errBody = (await response?.json()) as { err?: string; message?: string };
+        const errBody = (await response?.json()) as {
+          err?: string;
+          message?: string;
+        };
         errorDetail = errBody?.err || errBody?.message || "";
       } catch {
         // ignore JSON parse failure on error body
@@ -609,9 +754,40 @@ export class FigmaClient {
         );
       }
       if (status === 429) {
-        const retryMsg = retryAfter ? ` Retry after ${retryAfter}s.` : "";
+        const diagParts: string[] = [];
+        if (retryAfter) {
+          const secs = parseInt(retryAfter, 10);
+          diagParts.push(
+            !isNaN(secs) && secs > 0
+              ? `Retry-After: ${secs}s (~${this.formatSecondsHuman(secs)})`
+              : `Retry-After: ${retryAfter}`
+          );
+        }
+        if (rateLimitType) {
+          const typeHint =
+            rateLimitType.toLowerCase() === "low"
+              ? " (View/Collab/Starter seat — very strict monthly quota on /nodes)"
+              : "";
+          diagParts.push(`Rate-Limit-Type: ${rateLimitType}${typeHint}`);
+        }
+        if (planTier) {
+          diagParts.push(`Plan-Tier: ${planTier}`);
+        }
+        if (upgradeLink) {
+          diagParts.push(`Upgrade-Link: ${upgradeLink}`);
+        }
+
+        const diagStr =
+          diagParts.length > 0 ? ` [${diagParts.join(" | ")}]` : "";
+        const retrySummary =
+          attempts > 0 ? ` after ${attempts} retries` : "";
+        const tip =
+          rateLimitType?.toLowerCase() === "low"
+            ? "Tip: Your Figma token has a 'low' (View/Collab/Starter) seat limit. Use a Full/Dev seat token, or pass only specific frame URLs (batched in 1 request) instead of huge pages."
+            : "Tip: Pass specific frame URLs together (batched into 1 request) or cache the page once with cache_design to avoid live API calls.";
+
         throw new FigmaApiError(
-          `Figma API rate limit exceeded (429 Too Many Requests) after ${attempts} retries.${retryMsg} Tip: cache the whole page (node-id=0:1) with cache_design to avoid live API calls. ${errorDetail}`.trim(),
+          `Figma API rate limit exceeded (429 Too Many Requests)${retrySummary}.${diagStr} ${tip} ${errorDetail}`.trim(),
           429
         );
       }
